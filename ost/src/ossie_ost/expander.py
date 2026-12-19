@@ -913,6 +913,15 @@ def _expand_join(
     relation_names.update(table.name.lower() for table in select.find_all(exp.Table) if not table.db)
     joined_name = find_new_name(relation_names, "joined")
 
+    # The alias of "spine" must be visible in subqueries without hiding
+    # references to tables in an outer query.
+    scope = build_scope(select)
+    assert scope is not None
+    scopes = {id(child.expression): child for child in scope.traverse()}
+    reserved_names = {name.lower() for child in scopes.values() if child is not scope for name, _ in child.references}
+    reserved_names.update(column.table.lower() for column in scope.external_columns if column.table)
+    spine_alias = find_new_name(reserved_names, "g")
+
     # Project, in "joined", the key and the columns of each relation
     # whose measures the query evaluates.
     joined_items = [exp.alias_(k.copy(), n) for k, n in zip(keys, names, strict=True)]
@@ -950,7 +959,7 @@ def _expand_join(
         for name in names:
             condition = exp.and_(
                 condition,
-                exp.NullSafeEQ(this=exp.column(name, "j"), expression=exp.column(name, "g")),
+                exp.NullSafeEQ(this=exp.column(name, "j"), expression=exp.column(name, spine_alias)),
             )
         inner = (
             exp.select(*inner_items)
@@ -961,12 +970,6 @@ def _expand_join(
         for column in list(expression.find_all(exp.Column)):
             column.replace(exp.column(column.name, "x"))
         subqueries.append((node, exp.select(expression).from_(inner.subquery("x")).subquery()))
-
-    # Replace each grouping key, outside AGG(), with the key's column in
-    # "spine", and each AGG(m) with its subquery.
-    scope = build_scope(select)
-    assert scope is not None
-    scopes = {id(child.expression): child for child in scope.traverse()}
 
     def may_bind_locally(column: exp.Column) -> bool:
         child = scopes.get(id(column.find_ancestor(exp.Select)))
@@ -986,15 +989,17 @@ def _expand_join(
 
     comparison_keys = {id(key): comparison_key(key) for key in keys}
 
+    # Replace each grouping key, outside AGG(), with the key's column in
+    # "spine", and each AGG(m) with its subquery.
     def replace_keys(node: exp.Expression) -> exp.Expression:
         if _measure_ref(node) is not None:
             return node
         for key, name in zip(keys, names, strict=True):
             if node == key and not any(may_bind_locally(column) for column in node.find_all(exp.Column)):
-                return exp.column(name, "g")
+                return exp.column(name, spine_alias)
             normalized = comparison_keys[id(key)]
             if type(node) is type(normalized) and node.find_ancestor(exp.Select) is select and comparison_key(node) == normalized:
-                return exp.column(name, "g")
+                return exp.column(name, spine_alias)
         return node
 
     for arg in ("expressions", "having", "order"):
@@ -1026,7 +1031,7 @@ def _expand_join(
         spine_name = find_new_name(relation_names, "spine")
         spine = exp.select(*[exp.column(n) for n in names]).distinct().from_(joined_name)
         with_.append("expressions", exp.CTE(this=spine, alias=exp.TableAlias(this=exp.to_identifier(spine_name))))
-        select.set("from_", exp.From(this=exp.alias_(exp.to_table(spine_name), "g", table=True)))
+        select.set("from_", exp.From(this=exp.alias_(exp.to_table(spine_name), spine_alias, table=True)))
     select.set("with_", with_)
     select.set("group", None)
     having = select.args.get("having")

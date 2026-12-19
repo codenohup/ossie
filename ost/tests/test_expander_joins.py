@@ -192,6 +192,34 @@ def test_measure_join_group_key_rewrite_respects_subquery_scope(subquery, expect
     assert connection.execute(expand(query, catalog)).fetchall() == expected
 
 
+@pytest.mark.parametrize("source", ["scott_model.emp g", "(SELECT deptno FROM scott.emp) G"])
+def test_measure_join_avoids_subquery_aliases(source, catalog, connection):
+    query = (
+        "SELECT d.deptno, AGG(e.emp_count), "
+        f"(SELECT COUNT(*) FROM {source} WHERE g.deptno = d.deptno) "
+        "FROM scott_model.dept d JOIN scott_model.emp e ON e.deptno = d.deptno "
+        "GROUP BY d.deptno ORDER BY 1"
+    )
+
+    assert connection.execute(expand(query, catalog)).fetchall() == [(10, 3, 3), (20, 5, 5), (30, 6, 6)]
+
+
+def test_measure_join_preserves_outer_reference_when_renaming_spine(catalog, connection):
+    query = """
+        SELECT g_2.deptno FROM scott.dept g_2
+        WHERE EXISTS (
+            SELECT 1
+            FROM scott_model.emp e JOIN scott_model.dept d ON e.deptno = d.deptno
+            GROUP BY d.deptno
+            HAVING d.deptno = g_2.deptno
+               AND AGG(e.emp_count) >= (SELECT COUNT(*) FROM scott.emp g WHERE g.deptno = 20)
+        )
+        ORDER BY 1
+    """
+
+    assert connection.execute(expand(query, catalog)).fetchall() == [(20,), (30,)]
+
+
 @pytest.mark.parametrize(
     ("source", "value", "expected"),
     [
